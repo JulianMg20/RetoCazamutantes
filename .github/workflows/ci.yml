@@ -1,0 +1,87 @@
+# CI del reto: en cada push y pull request corre toda la suite
+# (backend con su BD, front y E2E) y exige los umbrales de cobertura.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+
+    # PostgreSQL propia del job: mismo usuario, base y puerto que compose.yaml
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: reto
+          POSTGRES_PASSWORD: reto
+          POSTGRES_DB: pacientes
+        ports:
+          - "5560:5432"
+        options: >-
+          --health-cmd "pg_isready -U reto -d pacientes"
+          --health-interval 2s
+          --health-retries 15
+
+    env:
+      DATABASE_URL: postgres://reto:reto@localhost:5560/pacientes
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          package_json_file: api/package.json
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            api/pnpm-lock.yaml
+            front/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+
+      # 1. Backend: unitarias, API, dobles e integración con la BD (umbral 80 %)
+      - name: Tests del backend
+        working-directory: api
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      # 2. Front: componentes (umbral 80 %)
+      - name: Tests del front
+        working-directory: front
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      # 3. Arranca el backend en segundo plano: sigue vivo en los pasos siguientes
+      - name: Arrancar el backend
+        working-directory: api
+        run: pnpm start > api.log 2>&1 &
+
+      - name: Instalar Playwright con chromium
+        working-directory: e2e
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      # Espera a que el API responda (máximo 60 s), sin sleeps fijos
+      - name: Esperar al API
+        run: curl --silent --fail --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8160/api/pacientes
+
+      # 4. E2E (Playwright levanta el front)
+      - name: Tests E2E
+        working-directory: e2e
+        run: pnpm test
+
+      # Si algo falla, el reporte de Playwright y el log del backend quedan descargables
+      - uses: actions/upload-artifact@v7.0.1
+        if: failure()
+        with:
+          name: reportes
+          path: |
+            e2e/playwright-report/
+            api/api.log
+          retention-days: 7
